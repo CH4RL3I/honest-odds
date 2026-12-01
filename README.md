@@ -90,6 +90,14 @@ uv run pmcal fetch --sample 3000 # rebuild from the APIs (roughly an hour; cache
 - Murphy, A. H. (1973). A New Vector Partition of the Probability Score. *Journal of Applied Meteorology* 12(4), 595-600.
 - Wilson, E. B. (1927). Probable Inference, the Law of Succession, and Statistical Inference. *Journal of the American Statistical Association* 22(158), 209-212.
 
+## Disclaimer
+
+Research code, written to answer one question and report the result. Nothing here is investment advice. This project is not affiliated with or endorsed by any company, platform or data provider named in it.
+
 ## License
 
 MIT, Emilio Gappa, 2026.
+
+---
+
+Built and maintained by [Emilio Gappa](https://gappa.me) · [LinkedIn](https://www.linkedin.com/in/emiliogappa/)
