@@ -22,13 +22,19 @@ jobs:
       - run: uv sync --locked --python 3.12
       - name: Check out the log branch (create it as an orphan on the first run)
         run: |
-          if git ls-remote --exit-code --heads origin forward-log >/dev/null; then
+          # exit 2 means no such ref; any other failure (auth, network) stops the run
+          rc=0
+          git ls-remote --exit-code --heads origin forward-log >/dev/null || rc=$?
+          if [ "$rc" -eq 0 ]; then
             git fetch --depth=1 origin forward-log
             git worktree add -B forward-log log FETCH_HEAD
-          else
+          elif [ "$rc" -eq 2 ]; then
             git worktree add --detach log
             git -C log checkout --orphan forward-log
             git -C log rm -rfq .
+          else
+            echo "git ls-remote failed with exit $rc" >&2
+            exit "$rc"
           fi
       - name: Score, then pick
         run: uv run --locked pmcal forward run --log-dir log
@@ -46,5 +52,6 @@ jobs:
           day=$(echo "$last" | cut -d, -f1 | cut -c1-10)
           picks=$(echo "$last" | cut -d, -f4)
           resolved=$(echo "$last" | cut -d, -f5)
-          git commit -q -m "forward: $day, $picks new picks, $resolved resolved"
+          void=$(echo "$last" | cut -d, -f6)
+          git commit -q -m "forward: $day, $picks new picks, $resolved resolved, $void void"
           git push origin HEAD:forward-log

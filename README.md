@@ -87,7 +87,7 @@ The backtest above is one test window. To check the 7-day rule on markets it has
 
 - **Frozen:** the logistic mapping refitted on all 2,863 markets of `data/sample.parquet` at 7 days (intercept 0.302, slope 1.091, with the file's sha256), the decision (buy the side with the higher model expected profit after costs, bet when it is above 0; 0.02 and 0.05 are reported as subsets of the same picks), the costs (1 cent half-spread, 2% fee on winnings), the universe (live Yes/No markets with at least USD 20,000 volume, open at least 31 days, ending 7 to 8 days after the run) and the price and outcome conventions of the study.
 - **Daily run:** a GitHub Action (`.github/workflows/forward.yml`) scores closed markets, then logs new picks before they resolve. A second track records the order-book best ask at pick time and scores the same picks as if bought there.
-- **Log:** append-only CSVs and a `summary.json` on the [`forward-log`](https://github.com/CH4RL3I/honest-odds/tree/forward-log) branch. Each run records the sha256 of the pick file, and a run aborts if earlier rows were changed.
+- **Log:** append-only CSVs and a `summary.json` on the [`forward-log`](https://github.com/CH4RL3I/honest-odds/tree/forward-log) branch. Each run records the sha256 of the rule and of the pick, result and seen files, and a run aborts if earlier rows were changed, a file is missing, or the rule file differs from the one the log started with.
 - **Verdict:** the first verdict comes after 300 resolved picks at threshold 0; until then the summary says "interim". No early stop and no rule change; a changed rule would be a new version with its own record.
 
 Paper trading only: no orders are placed. No results are claimed here yet.

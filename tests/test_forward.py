@@ -1,7 +1,11 @@
 import json
 import os
+import shutil
+import subprocess
+import textwrap
 from pathlib import Path
 
+import httpx
 import numpy as np
 import pytest
 
@@ -61,11 +65,15 @@ class FakeClient:
         if url.endswith("/prices-history"):
             return {"history": self.history.get(params["market"], [])}
         if url.endswith("/book"):
-            return self.books.get(params["token_id"])
+            tok = params["token_id"]
+            b = self.books.get(tok)
+            if b is None:
+                return None  # what LiveClient returns for a 404 (no order book)
+            return {"asset_id": tok, "timestamp": str((NOW - 30) * 1000)} | b
         if "/markets/" in url:
             mid = url.rsplit("/", 1)[1]
             return self.markets.get(
-                mid, {"id": mid, "closed": False, "tags": [{"label": "Politics"}]}
+                mid, {"id": mid, "active": True, "closed": False, "tags": [{"label": "Politics"}]}
             )
         raise AssertionError(url)
 
@@ -193,6 +201,7 @@ def test_pick_only_positive_ev_and_once(rule, tmp_path):
         "eligible": 3,
         "new_picks": len(expected),
         "newly_resolved": 0,
+        "newly_void": 0,
     }
     # next run sees the same markets (still in the window): nothing is decided twice
     out2 = fw.run(
@@ -256,6 +265,7 @@ def closed(prices, uma="resolved", closed_time=NOW - DAY):
     return {
         "id": "1",
         "closed": True,
+        "outcomes": json.dumps(["Yes", "No"]),
         "outcomePrices": json.dumps([str(p) for p in prices]),
         "closedTime": iso(closed_time),
         "umaResolutionStatus": uma,
@@ -410,3 +420,276 @@ def test_full_cycle_pick_then_score(rule, tmp_path):
     # a third run settles nothing new
     out = fw.run(tmp_path, rp, client=c, now_ts=NOW + 10 * DAY, log=lambda *a: None)
     assert out["stats"]["newly_resolved"] == 0
+
+
+# ---------------------------------------------------------------- review round 1
+
+RULE = ROOT / "forward/rule.json"
+QUIET = {"log": lambda *a: None}
+
+
+def test_rule_outcome_text_defines_final(rule):  # F01: the grace is stated in the rule
+    text = rule["outcome"]["rule"]
+    assert "Final means after UMA resolution or 7 days after close" in text
+    assert json.loads(RULE.read_text())["outcome"]["rule"] == text
+
+
+def _live_client(handler):
+    c = fw.LiveClient(min_interval=0, retries=2)
+    c._http = httpx.Client(transport=httpx.MockTransport(handler))
+    return c
+
+
+def test_live_client_status_handling(monkeypatch):  # F02
+    monkeypatch.setattr(fw.time, "sleep", lambda s: None)
+    calls = []
+
+    def handler(req):
+        calls.append(req.url.path)
+        code = {"/missing": 404, "/bad": 400, "/down": 503}.get(req.url.path, 200)
+        return httpx.Response(code, json={"error": "x"} if code != 200 else {"ok": 1})
+
+    c = _live_client(handler)
+    assert c.get_json("https://h/ok", {}) == {"ok": 1}
+    assert c.get_json("https://h/missing", {}) is None
+    with pytest.raises(fw.ForwardError, match="400"):
+        c.get_json("https://h/bad", {})
+    assert calls.count("/bad") == 1  # a bad request is not retried
+    with pytest.raises(fw.ForwardError, match="503"):
+        c.get_json("https://h/down", {})
+    assert calls.count("/down") == 2
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,  # 404 on prices-history
+        {"error": "invalid token"},  # 200 error object without a history key
+        {"history": [{"t": NOW - 60, "p": 1.5}]},
+        {"history": [{"t": "x", "p": 0.4}]},
+        {"history": [{"t": NOW - 60}]},
+    ],
+)
+def test_history_errors_abort_before_writing(rule, tmp_path, payload):  # F02
+    c = _client(rule, {1: 0.40})
+    real = c.get_json
+
+    def get_json(url, params, cache_key=None):
+        return payload if url.endswith("/prices-history") else real(url, params)
+
+    c.get_json = get_json
+    with pytest.raises(fw.ForwardError, match="history"):
+        fw.run(tmp_path, RULE, client=c, now_ts=NOW, **QUIET)
+    assert list(tmp_path.iterdir()) == []  # no seen.csv, nothing at all
+
+
+def test_valid_empty_history_is_no_price(rule):  # F02
+    c = FakeClient([raw_market(1, NOW + 7 * DAY + 3600)], {"y1": []})
+    _, picks, seen = fw.make_picks(c, rule, NOW, set(), **QUIET)
+    assert picks == [] and seen[0]["decision"] == "no_price"
+
+
+def test_book_missing_vs_malformed():  # F02
+    ok = {"asset_id": "t", "timestamp": "1800000000000", "bids": [], "asks": []}
+
+    class C:
+        def __init__(self, book):
+            self.book = book
+
+        def get_json(self, url, params, cache_key=None):
+            return self.book
+
+    assert fw.fetch_book(C(None), "t") == {"bid": None, "ask": None, "last": None, "ts": None}
+    assert fw.fetch_book(C(ok), "t")["ts"] == NOW
+    for bad in (
+        {"error": "x"},
+        ok | {"asset_id": "other"},
+        ok | {"timestamp": None},
+        ok | {"asks": None},
+        ok | {"bids": [{"price": "abc"}]},
+        ok | {"asks": [{"price": "1.2"}]},
+        ok | {"last_trade_price": "-0.1"},
+    ):
+        with pytest.raises(fw.ForwardError):
+            fw.fetch_book(C(bad), "t")
+
+
+def test_malformed_listing_fails_the_run(tmp_path):  # F03
+    end = NOW + 7 * DAY + 3600
+    no_active = raw_market(2, end)
+    del no_active["active"]
+    no_tokens = raw_market(5, end, clobTokenIds=json.dumps(["y5"]))
+    for row in (
+        {},
+        no_active,
+        raw_market(3, end, closed="false"),
+        raw_market(4, end, endDate=""),
+        no_tokens,
+    ):
+        c = FakeClient([row])
+        with pytest.raises(fw.ForwardError):
+            fw.run(tmp_path, RULE, client=c, now_ts=NOW, **QUIET)
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_outcome_labels_exact():  # F03
+    end = NOW + 7 * DAY + 3600
+    assert fw.parse_live_market(raw_market(1, end, outcomes=(" Yes", "No")), NOW) is None
+    assert fw.parse_live_market(raw_market(2, end, outcomes=("yes", "no")), NOW) is None
+
+
+def test_malformed_settlement_fails(rule):  # F03
+    pk = [_pick()]
+    for bad in (
+        closed([1, 0]) | {"id": "2"},  # another market's detail
+        {k: v for k, v in closed([1, 0]).items() if k != "outcomePrices"},
+        closed([2, -1]),
+        closed([1, 0]) | {"closed": "true"},
+        closed([1, 0]) | {"outcomes": json.dumps(["No", "Yes"])},
+    ):
+        with pytest.raises(fw.ForwardError):
+            fw.score_picks(FakeClient([], markets={"1": bad}), rule, pk, set(), NOW)
+    with pytest.raises(fw.ForwardError, match="no market"):
+        fw.score_picks(FakeClient([], markets={"1": None}), rule, pk, set(), NOW)
+
+
+def test_rule_bound_to_log(rule, tmp_path):  # F04
+    log_dir = tmp_path / "log"
+    fw.run(log_dir, RULE, client=_client(rule, {1: 0.40}), now_ts=NOW, **QUIET)
+    # same parameters, different file: refused against the existing log
+    same = tmp_path / "same.json"
+    same.write_text(json.dumps(json.loads(RULE.read_text())) + "\n")
+    fw.load_rule(same)
+    c = _client(rule, {})
+    with pytest.raises(fw.ForwardError, match="rule sha256"):
+        fw.run(log_dir, same, client=c, now_ts=NOW + 600, **QUIET)
+    assert c.calls == []
+    # a version-1 file whose executable parameters differ from the code: refused outright
+    for section, key, value in (
+        ("costs", "half_spread", 0.0),
+        ("universe", "min_volume_usd", 1000.0),
+        ("price", "max_stale_days", 5.0),
+        ("outcome", "clean_tol", 0.05),
+        ("evaluation", "first_verdict_after_resolved_picks", 100),
+    ):
+        r = json.loads(RULE.read_text())
+        r[section][key] = value
+        other = tmp_path / f"{section}.json"
+        other.write_text(json.dumps(r))
+        with pytest.raises(fw.ForwardError, match=section):
+            fw.load_rule(other)
+
+
+def test_decision_time_and_book_time(rule):  # F05
+    m = raw_market(1, NOW + 7 * DAY + 3600)
+    h = [
+        {"t": NOW - 3600, "p": 0.6},
+        {"t": NOW + 300, "p": 0.4},  # after the run started, before the decision
+        {"t": NOW + 900, "p": 0.9},  # after the decision: never used
+    ]
+    c = FakeClient([m], {"y1": h}, {"y1": book(0.4, 0.45), "n1": book(0.55, 0.6)})
+    _, picks, _ = fw.make_picks(c, rule, NOW, set(), clock=lambda: NOW + 600, **QUIET)
+    p = picks[0]
+    assert float(p["price"]) == 0.4 and p["price_ts"] == iso(NOW + 300)
+    assert p["run_time_utc"] == iso(NOW) and p["decision_time_utc"] == iso(NOW + 600)
+    assert p["yes_book_ts"] == iso(NOW - 30) and p["no_book_ts"] == iso(NOW - 30)
+    # closed between listing and recording: no pick, decided once
+    c.markets = {"1": {"id": "1", "active": True, "closed": True}}
+    _, picks, seen = fw.make_picks(c, rule, NOW, set(), clock=lambda: NOW + 600, **QUIET)
+    assert picks == [] and seen[0]["decision"] == "closed"
+
+
+def test_seen_and_missing_files_checked_before_network(rule, tmp_path):  # F06
+    prices = {1: 0.40, 2: 0.03}
+    fw.run(tmp_path, RULE, client=_client(rule, prices), now_ts=NOW, **QUIET)
+    seen = tmp_path / "seen.csv"
+    original = seen.read_text()
+    assert "no_bet" in original
+    seen.write_text("".join(line for line in original.splitlines(True) if "no_bet" not in line))
+    c = _client(rule, prices)
+    with pytest.raises(fw.ForwardError, match="seen.csv changed"):
+        fw.run(tmp_path, RULE, client=c, now_ts=NOW + 600, **QUIET)
+    seen.unlink()
+    with pytest.raises(fw.ForwardError, match="seen.csv is missing"):
+        fw.run(tmp_path, RULE, client=c, now_ts=NOW + 600, **QUIET)
+    seen.write_text(original)
+    (tmp_path / "runs.csv").unlink()
+    with pytest.raises(fw.ForwardError, match="no recorded run"):
+        fw.run(tmp_path, RULE, client=c, now_ts=NOW + 600, **QUIET)
+    assert c.calls == []
+
+
+@pytest.mark.parametrize("thr", [0.0, 0.02, 0.05])
+def test_threshold_boundaries_survive_the_csv(rule, tmp_path, monkeypatch, thr):  # F08
+    above = thr + 4e-7  # rounds to the threshold at six decimals
+    evs = {1: thr, 2: above, 3: 0.2}
+    prices = {1: 0.11, 2: 0.22, 3: 0.33}
+    by_price = {prices[i]: ev for i, ev in evs.items()}
+    monkeypatch.setattr(fw, "decide", lambda rule, price: (0.5, "Yes", by_price[price]))
+    fw.run(tmp_path, RULE, client=_client(rule, prices), now_ts=NOW, **QUIET)
+    picks = fw.read_rows(tmp_path / "picks.csv")
+    stored = {p["market_id"]: float(p["ev"]) for p in picks}
+    assert stored["2"] == above and ("1" in stored) == (thr > 0)
+    s = fw.summarise(picks, [], rule, "x", NOW)["tracks"]["primary"]
+    above_thr = {k: v["n_picks"] for k, v in s.items()}
+    assert above_thr[f"{thr:.2f}"] == 2  # the pick just above thr, and the 0.2 one
+    assert above_thr["0.00"] == (3 if thr > 0 else 2)
+
+
+def test_resolved_time_source():  # F09
+    early = closed([1, 0], closed_time=NOW - 3 * DAY)
+    assert fw.settle(early, NOW) == ("resolved", 1, iso(NOW - 3 * DAY), "closedTime")
+    no_ct = {k: v for k, v in early.items() if k != "closedTime"} | {"endDate": iso(NOW + 5 * DAY)}
+    assert fw.settle(no_ct, NOW) == ("resolved", 1, iso(NOW), "observed")
+    for bad in ("not a date", iso(NOW + DAY)):
+        with pytest.raises(fw.ForwardError, match="closedTime"):
+            fw.settle(early | {"closedTime": bad}, NOW)
+
+
+def _workflow_step(name):
+    text = (ROOT / ".github/workflows/forward.yml").read_text()
+    after = text.split(f"- name: {name}", 1)[1]
+    block = after.split("run: |\n", 1)[1]
+    lines = []
+    for line in block.splitlines():
+        if line.strip().startswith("- ") and not line.startswith(" " * 10):
+            break
+        lines.append(line)
+    return textwrap.dedent("\n".join(lines))
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+@pytest.mark.parametrize("rc,expect", [(0, "fetch"), (2, "--orphan"), (128, None)])
+def test_workflow_orphan_only_when_branch_absent(tmp_path, rc, expect):  # F10
+    script = _workflow_step("Check out the log branch")
+    fake = tmp_path / "bin" / "git"
+    fake.parent.mkdir()
+    fake.write_text(
+        '#!/bin/sh\necho "$*" >> "$GIT_LOG"\n[ "$1" = ls-remote ] && exit "$RC"\nexit 0\n'
+    )
+    fake.chmod(0o755)
+    log = tmp_path / "git.log"
+    env = dict(os.environ, PATH=f"{fake.parent}:{os.environ['PATH']}", GIT_LOG=str(log), RC=str(rc))
+    r = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
+    calls = log.read_text()
+    if expect is None:
+        assert r.returncode == rc and "worktree" not in calls and "orphan" not in calls
+    else:
+        assert r.returncode == 0 and expect in calls
+
+
+def test_void_not_counted_as_resolved(rule, tmp_path):  # F11
+    c = _client(rule, {1: 0.40, 4: 0.40})
+    fw.run(tmp_path, RULE, client=c, now_ts=NOW, **QUIET)
+    picked = [p["market_id"] for p in fw.read_rows(tmp_path / "picks.csv")]
+    assert picked == ["1", "4"]
+    c.listing = []
+    c.markets = {
+        "1": closed([1, 0], closed_time=NOW + 8 * DAY) | {"id": "1"},
+        "4": closed([0.5, 0.5], closed_time=NOW + 8 * DAY) | {"id": "4"},
+    }
+    out = fw.run(tmp_path, RULE, client=c, now_ts=NOW + 9 * DAY, **QUIET)
+    assert (out["stats"]["newly_resolved"], out["stats"]["newly_void"]) == (1, 1)
+    last = fw.read_rows(tmp_path / "runs.csv")[-1]
+    assert (last["newly_resolved"], last["newly_void"]) == ("1", "1")
+    assert last["rule_sha256"] == fw.sha256_file(RULE)

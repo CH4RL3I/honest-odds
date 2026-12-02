@@ -56,7 +56,7 @@
     "at_ask_track": "buy the chosen side at its best ask, fee on winnings, no extra half-spread; missing ask -> n/a"
   },
   "outcome": {
-    "rule": "market closed and final Yes price within clean_tol of 1 -> outcome 1, of 0 -> outcome 0; closed otherwise -> void (excluded from scores, listed); not closed -> open",
+    "rule": "market closed and final Yes price within clean_tol of 1 -> outcome 1, of 0 -> outcome 0; closed otherwise -> void (excluded from scores, listed); not closed -> open. Final means after UMA resolution or 7 days after close, as in the study's use of final prices: a closed market with a clean price settles at once; one with an unclean price stays open until umaResolutionStatus == resolved or 7 days after close, then it is void",
     "clean_tol": 0.01,
     "void_when": "closed, unclean price, and umaResolutionStatus == resolved or closed for at least 7 days"
   },
