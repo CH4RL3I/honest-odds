@@ -48,10 +48,14 @@ VERDICT_AFTER = 300  # resolved picks at threshold 0
 VOID_GRACE_DAYS = 7.0  # a closed market with an unclean price is void once UMA says resolved
 MAX_PAGES = 200  # safety cap on the Gamma listing
 CLOCK_SLACK_S = 300  # tolerated clock difference between this runner and Gamma
+STUDY_DATA = "data/sample.parquet"
+# CLOB /book for a token without an order book (probed live 2026-12-02: unknown token ids and
+# the tokens of a resolved market both answer exactly this; a missing token_id answers 400)
+NO_BOOK = (404, {"error": "No orderbook exists for the requested token id"})
 
 PICK_COLS = [
-    "run_time_utc",
-    "decision_time_utc",
+    "pick_time_utc",  # this market's decision time: its price cutoff
+    "run_time_utc",  # the run's start: the eligibility window
     "market_id",
     "slug",
     "question",
@@ -162,14 +166,15 @@ def _fmt(x, nd: int = 6) -> str:
 
 
 class LiveClient(Client):
-    """api.Client without the disk cache, and loud: a request that still fails after all
-    retries raises instead of returning None. 404 returns None (no such resource; each caller
-    decides whether that is legitimate), 400 raises at once (a bad request is a bug)."""
+    """api.Client without the disk cache, and loud. get_status_json keeps the HTTP status apart
+    from the decoded body: 200, 400 and 404 come back as (status, body) (body is the decoded
+    JSON, or the text when it is not JSON; a 200 must be JSON), anything else is retried and
+    then raises. get_json returns the body of a 200 and raises on every other status."""
 
     def __init__(self, min_interval: float = 0.15, retries: int = 6):
         super().__init__(raw_dir=Path("."), min_interval=min_interval, retries=retries)
 
-    def get_json(self, url: str, params: dict, cache_key: str | None = None):
+    def get_status_json(self, url: str, params: dict) -> tuple[int, object]:
         delay = 1.0
         last = "no attempt"
         for _ in range(self.retries):
@@ -177,17 +182,24 @@ class LiveClient(Client):
             try:
                 r = self._http.get(url, params=params)
                 if r.status_code == 200:
-                    return r.json()
-                if r.status_code == 404:
-                    return None
-                if r.status_code == 400:
-                    raise ForwardError(f"HTTP 400 from {url} {params}: {r.text[:200]}")
+                    return 200, r.json()
+                if r.status_code in (400, 404):
+                    try:
+                        return r.status_code, r.json()
+                    except ValueError:
+                        return r.status_code, r.text
                 last = f"HTTP {r.status_code}"
             except (httpx.HTTPError, ValueError) as e:
                 last = f"{type(e).__name__}: {e}"
             time.sleep(delay)
             delay = min(delay * 2, 30)
         raise ForwardError(f"request failed after {self.retries} tries: {url} ({last})")
+
+    def get_json(self, url: str, params: dict, cache_key: str | None = None):
+        status, body = self.get_status_json(url, params)
+        if status != 200:
+            raise ForwardError(f"HTTP {status} from {url} {params}: {str(body)[:200]}")
+        return body
 
 
 # ---------------------------------------------------------------- freeze
@@ -311,7 +323,20 @@ def rule_terms() -> dict:
     return json.loads(json.dumps(terms))  # the form it has after a round trip through the file
 
 
+def mapping_terms() -> dict:
+    """The non-numeric part of the mapping, as predict() implements it."""
+    return {
+        "form": "p_hat = expit(intercept + slope * logit(clip(price, 0.01, 0.99)))",
+        "fitted_on": (
+            f"{STUDY_DATA}, all markets, horizon_days == {HORIZON_DAYS} "
+            "(pmcal.metrics.fit_recalibration)"
+        ),
+    }
+
+
 def build_rule(data: Path, results_md: Path, today: str | None = None) -> dict:
+    if Path(data).as_posix() != STUDY_DATA:
+        raise ForwardError(f"the version-1 rule is fitted on {STUDY_DATA}, not {data}")
     df = pd.read_parquet(data)
     d7 = df[df["horizon_days"] == HORIZON_DAYS]
     if d7["market_id"].duplicated().any():
@@ -325,14 +350,11 @@ def build_rule(data: Path, results_md: Path, today: str | None = None) -> dict:
         "frozen_at": today or datetime.now(UTC).strftime("%Y-%m-%d"),
         "description": terms.pop("description"),
         "mapping": {
-            "form": "p_hat = expit(intercept + slope * logit(clip(price, 0.01, 0.99)))",
+            "form": mapping_terms()["form"],
             "intercept": fit.intercept,
             "slope": fit.slope,
             "n": int(fit.n),
-            "fitted_on": (
-                f"{Path(data).as_posix()}, all markets, horizon_days == {HORIZON_DAYS} "
-                "(pmcal.metrics.fit_recalibration)"
-            ),
+            "fitted_on": mapping_terms()["fitted_on"],
             "data_sha256": sha256_file(data),
         },
     }
@@ -365,9 +387,24 @@ def load_rule(path: Path) -> dict:
                 f"rule file section {key!r} differs from what this code executes; "
                 "a changed rule needs a new version and its own log"
             )
-    m = rule.get("mapping") or {}
-    if not all(_num(m.get(k)) is not None for k in ("intercept", "slope")):
-        raise ForwardError("rule file has no finite mapping intercept and slope")
+    m = rule.get("mapping")
+    fitted = {"intercept", "slope", "n", "data_sha256"}
+    if not isinstance(m, dict) or set(m) != set(mapping_terms()) | fitted:
+        raise ForwardError("rule file mapping does not have the version-1 fields")
+    for key, want in mapping_terms().items():
+        if m[key] != want:
+            raise ForwardError(
+                f"rule file mapping {key!r} differs from what this code executes; "
+                "only the fitted numbers come from the file"
+            )
+    coef_ok = all(
+        isinstance(m[k], float | int) and not isinstance(m[k], bool) and _num(m[k]) is not None
+        for k in ("intercept", "slope")
+    )
+    if not coef_ok or not isinstance(m["n"], int) or isinstance(m["n"], bool) or m["n"] <= 0:
+        raise ForwardError("rule file has no finite mapping intercept, slope and n")
+    if not (isinstance(m["data_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", m["data_sha256"])):
+        raise ForwardError("rule file mapping data_sha256 is not a sha256")
     return rule
 
 
@@ -418,17 +455,21 @@ def parse_live_market(raw: dict, run_ts: float) -> LiveMarket | None:
     active = _bool(raw, "active", where)
     closed = _bool(raw, "closed", where)
     outcomes = _json_list(raw, "outcomes", where)
+    if not all(isinstance(o, str) for o in outcomes):
+        raise ForwardError(f"{where}: outcome labels are not all strings: {outcomes!r}")
     end = _ts(raw, "endDate")
     if end is None:
         raise ForwardError(f"{where}: endDate missing or unparseable: {raw.get('endDate')!r}")
     start = _ts(raw, "startDate") or _ts(raw, "createdAt")
     if start is None:
         raise ForwardError(f"{where}: neither startDate nor createdAt is a timestamp")
-    volume = _num(raw.get("volumeNum"))
+    vkey = "volumeNum" if raw.get("volumeNum") is not None else "volume"
+    vraw = raw.get(vkey)
+    volume = (
+        None if isinstance(vraw, bool) or not isinstance(vraw, str | int | float) else _num(vraw)
+    )
     if volume is None:
-        volume = _num(raw.get("volume"))
-    if volume is None or isinstance(raw.get("volumeNum"), bool):
-        raise ForwardError(f"{where}: no numeric volumeNum or volume")
+        raise ForwardError(f"{where}: {vkey} is not a number: {vraw!r}")
     if closed or not active:
         return None
     if outcomes != ["Yes", "No"]:  # exactly as frozen, no normalising
@@ -518,10 +559,13 @@ def _book_prices(book: dict, side: str, token: str) -> list[float]:
 
 def fetch_book(client, token: str) -> dict:
     """Best bid / best ask / last trade and the book's own timestamp for one token. A token
-    without an order book (404) gives all None; a malformed book fails the run."""
-    book = client.get_json(f"{CLOB}/book", {"token_id": token})
-    if book is None:
+    without an order book (exactly NO_BOOK) gives all None; any other non-200 answer and any
+    malformed book (including a JSON null) fail the run."""
+    status, book = client.get_status_json(f"{CLOB}/book", {"token_id": token})
+    if (status, book) == NO_BOOK:
         return {"bid": None, "ask": None, "last": None, "ts": None}
+    if status != 200:
+        raise ForwardError(f"CLOB book for {token}: HTTP {status} {str(book)[:200]}")
     if not isinstance(book, dict):
         raise ForwardError(f"CLOB book returned garbage for {token}: {str(book)[:200]}")
     if str(book.get("asset_id")) != token:
@@ -548,8 +592,6 @@ def fetch_book(client, token: str) -> dict:
 def fetch_market(client, market_id: str, params: dict | None = None) -> dict:
     """Gamma market detail, checked to be the requested market with a boolean closed flag."""
     raw = client.get_json(f"{GAMMA}/markets/{market_id}", params or {})
-    if raw is None:
-        raise ForwardError(f"Gamma has no market {market_id}")
     if not isinstance(raw, dict):
         raise ForwardError(f"Gamma market {market_id} payload is garbage: {str(raw)[:200]}")
     if str(raw.get("id")) != market_id:
@@ -615,6 +657,10 @@ def check_chain(log_dir: Path, rule_sha: str) -> None:
         path = files[name]
         if not path.exists():
             raise ForwardError(f"{name}.csv is missing from an established log")
+    if not (log_dir / "summary.json").exists():
+        raise ForwardError("summary.json is missing from an established log")
+    for name in HASHED:
+        path = files[name]
         if runs[-1].get(f"{name}_sha256") != sha256_file(path):
             raise ForwardError(f"{name}.csv changed since the last recorded run (sha256 mismatch)")
     bad = {r.get("rule_sha256") for r in runs} - {rule_sha}
@@ -655,13 +701,14 @@ def make_picks(client, rule: dict, run_ts: float, seen_ids: set[str], log=print,
             continue
         yes, no = fetch_book(client, m.yes_token), fetch_book(client, m.no_token)
         detail = fetch_market(client, m.market_id, {"include_tag": "true"})
-        if detail["closed"] or detail.get("active") is not True:
+        active = _bool(detail, "active", f"Gamma market {m.market_id}")
+        if detail["closed"] or not active:
             seen.append({"first_seen_utc": stamp, "market_id": m.market_id, "decision": "closed"})
             continue
         picks.append(
             {
+                "pick_time_utc": iso(decision_ts),
                 "run_time_utc": stamp,
-                "decision_time_utc": iso(decision_ts),
                 "market_id": m.market_id,
                 "slug": m.slug,
                 "question": m.question,
@@ -747,13 +794,18 @@ def pick_pnl(pick: dict, outcome: int, rule: dict) -> tuple[float, float | None]
     return primary, ((1 - ask) * (1 - f) if win else -ask)
 
 
-def score_picks(client, rule: dict, picks: list[dict], done_ids: set[str], now_ts: float):
+def score_picks(
+    client, rule: dict, picks: list[dict], done_ids: set[str], now_ts: float, clock=None
+):
+    """Settle open picks. Each market is judged at its own observation time, read from clock()
+    right after its detail arrives (closedTime check, "observed" fallback, void grace)."""
+    clock = clock or (lambda: now_ts)
     rows = []
     for pk in picks:
         if pk["market_id"] in done_ids:
             continue
         raw = fetch_market(client, pk["market_id"])
-        status, outcome, when, source = settle(raw, now_ts)
+        status, outcome, when, source = settle(raw, clock())
         if status == "open":
             continue
         row = {"market_id": pk["market_id"], "resolved_time": when}
@@ -879,8 +931,9 @@ def run(
 ) -> dict:
     """Score, then pick; write all log files at the end (or nothing on --dry-run).
 
-    now_ts is the run time (eligibility window, scoring); clock gives each market's decision
-    time (the real clock live; fixed at now_ts when a test passes now_ts without a clock)."""
+    now_ts is the run time (eligibility window, run record); clock gives each market's decision
+    and observation time (the real clock live; fixed at now_ts when a test passes now_ts
+    without a clock)."""
     log_dir = Path(log_dir)
     rule = load_rule(rule_path)
     rule_sha = sha256_file(rule_path)
@@ -903,7 +956,7 @@ def run(
     new_results: list[dict] = []
     if do_score:
         done = {r["market_id"] for r in results}
-        new_results = score_picks(client, rule, picks, done, now_ts)
+        new_results = score_picks(client, rule, picks, done, now_ts, clock)
         log(f"scored: {len(new_results)} newly resolved or void")
     stats = {"markets_scanned": 0, "eligible": 0, "new_picks": 0}
     new_picks: list[dict] = []
