@@ -81,6 +81,21 @@ uv run pmcal fetch --sample 3000 # rebuild from the APIs (roughly an hour; cache
 
 `fetch` is throttled, retries with exponential backoff and caches every raw response under `data/raw/` (gitignored). Rerunning after the listing changes will produce a different sample.
 
+## Forward test
+
+The backtest above is one test window. To check the 7-day rule on markets it has never seen, the rule is frozen in [`forward/rule.json`](forward/rule.json) (version 1, frozen 2026-12-02; the commit date on GitHub is the record) and run forward on live markets.
+
+- **Frozen:** the logistic mapping refitted on all 2,863 markets of `data/sample.parquet` at 7 days (intercept 0.302, slope 1.091, with the file's sha256), the decision (buy the side with the higher model expected profit after costs, bet when it is above 0; 0.02 and 0.05 are reported as subsets of the same picks), the costs (1 cent half-spread, 2% fee on winnings), the universe (live Yes/No markets with at least USD 20,000 volume, open at least 31 days, ending 7 to 8 days after the run) and the price and outcome conventions of the study.
+- **Daily run:** a GitHub Action (`.github/workflows/forward.yml`) scores closed markets, then logs new picks before they resolve. A second track records the order-book best ask at pick time and scores the same picks as if bought there.
+- **Log:** append-only CSVs and a `summary.json` on the [`forward-log`](https://github.com/CH4RL3I/honest-odds/tree/forward-log) branch. Each run records the sha256 of the pick file, and a run aborts if earlier rows were changed.
+- **Verdict:** the first verdict comes after 300 resolved picks at threshold 0; until then the summary says "interim". No early stop and no rule change; a changed rule would be a new version with its own record.
+
+Paper trading only: no orders are placed. No results are claimed here yet.
+
+```bash
+uv run pmcal forward pick --log-dir /tmp/fwd --dry-run   # today's picks, nothing written
+```
+
 ## References
 
 - Wolfers, J. and Zitzewitz, E. (2004). Prediction Markets. *Journal of Economic Perspectives* 18(2), 107-126.
