@@ -47,9 +47,11 @@ REPORT_THRESHOLDS = (0.0, 0.02, 0.05)
 VERDICT_AFTER = 300  # resolved picks at threshold 0
 VOID_GRACE_DAYS = 7.0  # a closed market with an unclean price is void once UMA says resolved
 MAX_PAGES = 200  # safety cap on the Gamma listing
+CLOCK_SLACK_S = 300  # tolerated clock difference between this runner and Gamma
 
 PICK_COLS = [
-    "pick_time_utc",
+    "run_time_utc",
+    "decision_time_utc",
     "market_id",
     "slug",
     "question",
@@ -63,12 +65,22 @@ PICK_COLS = [
     "no_bid",
     "no_ask",
     "last_trade",
+    "yes_book_ts",
+    "no_book_ts",
     "p_hat",
     "side",
     "ev",
     "rule_version",
 ]
-RESULT_COLS = ["market_id", "resolved_time", "outcome", "status", "pnl_primary", "pnl_at_ask"]
+RESULT_COLS = [
+    "market_id",
+    "resolved_time",
+    "resolved_time_source",
+    "outcome",
+    "status",
+    "pnl_primary",
+    "pnl_at_ask",
+]
 SEEN_COLS = ["first_seen_utc", "market_id", "decision"]
 RUN_COLS = [
     "run_time_utc",
@@ -76,9 +88,13 @@ RUN_COLS = [
     "eligible",
     "new_picks",
     "newly_resolved",
+    "newly_void",
     "picks_sha256",
     "results_sha256",
+    "seen_sha256",
+    "rule_sha256",
 ]
+HASHED = ("picks", "results", "seen")
 
 
 class ForwardError(RuntimeError):
@@ -104,6 +120,36 @@ def _num(x) -> float | None:
     return v if np.isfinite(v) else None
 
 
+def _price(x) -> float | None:
+    """A probability-like number in [0, 1] (number or numeric string), else None."""
+    if isinstance(x, bool):
+        return None
+    v = _num(x)
+    return v if v is not None and 0.0 <= v <= 1.0 else None
+
+
+def _bool(raw: dict, key: str, where: str) -> bool:
+    v = raw.get(key)
+    if not isinstance(v, bool):
+        raise ForwardError(f"{where}: field {key!r} is not a boolean: {v!r}")
+    return v
+
+
+def _json_list(raw: dict, key: str, where: str) -> list:
+    try:
+        v = _loads(raw.get(key))
+    except (TypeError, ValueError) as e:
+        raise ForwardError(f"{where}: field {key!r} is not a JSON list: {e}") from e
+    if not isinstance(v, list):
+        raise ForwardError(f"{where}: field {key!r} is not a list: {v!r}")
+    return v
+
+
+def _ts(raw: dict, key: str) -> int | None:
+    v = raw.get(key)
+    return parse_ts(v) if isinstance(v, str) else None
+
+
 def _fmt(x, nd: int = 6) -> str:
     if x is None or (isinstance(x, float) and not np.isfinite(x)):
         return ""
@@ -117,7 +163,8 @@ def _fmt(x, nd: int = 6) -> str:
 
 class LiveClient(Client):
     """api.Client without the disk cache, and loud: a request that still fails after all
-    retries raises instead of returning None. 400/404 return None (no such resource)."""
+    retries raises instead of returning None. 404 returns None (no such resource; each caller
+    decides whether that is legitimate), 400 raises at once (a bad request is a bug)."""
 
     def __init__(self, min_interval: float = 0.15, retries: int = 6):
         super().__init__(raw_dir=Path("."), min_interval=min_interval, retries=retries)
@@ -131,8 +178,10 @@ class LiveClient(Client):
                 r = self._http.get(url, params=params)
                 if r.status_code == 200:
                     return r.json()
-                if r.status_code in (400, 404):
+                if r.status_code == 404:
                     return None
+                if r.status_code == 400:
+                    raise ForwardError(f"HTTP 400 from {url} {params}: {r.text[:200]}")
                 last = f"HTTP {r.status_code}"
             except (httpx.HTTPError, ValueError) as e:
                 last = f"{type(e).__name__}: {e}"
@@ -190,34 +239,17 @@ def check_reference(ref: dict, df7: pd.DataFrame) -> None:
         raise ForwardError(f"results.md differs from a recomputation on the data: {bad}")
 
 
-def build_rule(data: Path, results_md: Path, today: str | None = None) -> dict:
-    df = pd.read_parquet(data)
-    d7 = df[df["horizon_days"] == HORIZON_DAYS]
-    if d7["market_id"].duplicated().any():
-        raise ForwardError("expected one 7-day row per market")
-    fit = fit_recalibration(d7["price"], d7["outcome"], groups=d7["market_id"])
-    ref = study_reference(Path(results_md).read_text())
-    check_reference(ref, d7)
+def rule_terms() -> dict:
+    """Every rule.json section this code executes, as the code executes it. The mapping, the
+    study reference and the freeze date come from the data; everything else must equal this."""
     c = Costs()
-    return {
+    terms = {
         "version": RULE_VERSION,
-        "frozen_at": today or datetime.now(UTC).strftime("%Y-%m-%d"),
         "description": (
             "Paper-trading forward test of the study's 7-day logistic recalibration rule on live "
             "Polymarket markets. Not trading advice. Any change is a new version with its own "
             "track record."
         ),
-        "mapping": {
-            "form": "p_hat = expit(intercept + slope * logit(clip(price, 0.01, 0.99)))",
-            "intercept": fit.intercept,
-            "slope": fit.slope,
-            "n": int(fit.n),
-            "fitted_on": (
-                f"{Path(data).as_posix()}, all markets, horizon_days == {HORIZON_DAYS} "
-                "(pmcal.metrics.fit_recalibration)"
-            ),
-            "data_sha256": sha256_file(data),
-        },
         "decision": {
             "side": "Yes or No, whichever has the higher model expected profit per contract after "
             "costs (pmcal.strategy.expected_and_realised_pnl; ties go to Yes)",
@@ -258,7 +290,10 @@ def build_rule(data: Path, results_md: Path, today: str | None = None) -> dict:
         "outcome": {
             "rule": "market closed and final Yes price within clean_tol of 1 -> outcome 1, of 0 "
             "-> outcome 0; closed otherwise -> void (excluded from scores, listed); not closed "
-            "-> open",
+            "-> open. Final means after UMA resolution or 7 days after close, as in the study's "
+            "use of final prices: a closed market with a clean price settles at once; one with "
+            "an unclean price stays open until umaResolutionStatus == resolved or 7 days after "
+            "close, then it is void",
             "clean_tol": CLEAN_TOL,
             "void_when": "closed, unclean price, and umaResolutionStatus == resolved or closed "
             f"for at least {VOID_GRACE_DAYS:g} days",
@@ -272,8 +307,36 @@ def build_rule(data: Path, results_md: Path, today: str | None = None) -> dict:
             "ci": "percentile bootstrap of mean pnl per contract (pmcal.metrics.bootstrap_ci, "
             "2000 draws, seed 0)",
         },
-        "study_reference": ref,
     }
+    return json.loads(json.dumps(terms))  # the form it has after a round trip through the file
+
+
+def build_rule(data: Path, results_md: Path, today: str | None = None) -> dict:
+    df = pd.read_parquet(data)
+    d7 = df[df["horizon_days"] == HORIZON_DAYS]
+    if d7["market_id"].duplicated().any():
+        raise ForwardError("expected one 7-day row per market")
+    fit = fit_recalibration(d7["price"], d7["outcome"], groups=d7["market_id"])
+    ref = study_reference(Path(results_md).read_text())
+    check_reference(ref, d7)
+    terms = rule_terms()
+    rule = {
+        "version": terms.pop("version"),
+        "frozen_at": today or datetime.now(UTC).strftime("%Y-%m-%d"),
+        "description": terms.pop("description"),
+        "mapping": {
+            "form": "p_hat = expit(intercept + slope * logit(clip(price, 0.01, 0.99)))",
+            "intercept": fit.intercept,
+            "slope": fit.slope,
+            "n": int(fit.n),
+            "fitted_on": (
+                f"{Path(data).as_posix()}, all markets, horizon_days == {HORIZON_DAYS} "
+                "(pmcal.metrics.fit_recalibration)"
+            ),
+            "data_sha256": sha256_file(data),
+        },
+    }
+    return rule | terms | {"study_reference": ref}
 
 
 def freeze(out: Path, data: Path, results_md: Path, today: str | None = None) -> dict:
@@ -288,9 +351,23 @@ def freeze(out: Path, data: Path, results_md: Path, today: str | None = None) ->
 
 
 def load_rule(path: Path) -> dict:
+    """The rule file, refused unless every executable section equals what this code runs."""
     rule = json.loads(Path(path).read_text())
-    if rule.get("version") != RULE_VERSION:
+    if not isinstance(rule, dict) or rule.get("version") != RULE_VERSION:
         raise ForwardError(f"this code implements rule version {RULE_VERSION}")
+    terms = rule_terms()
+    extra = set(rule) - set(terms) - {"frozen_at", "mapping", "study_reference"}
+    if extra:
+        raise ForwardError(f"rule file has sections this code does not know: {sorted(extra)}")
+    for key, want in terms.items():
+        if rule.get(key) != want:
+            raise ForwardError(
+                f"rule file section {key!r} differs from what this code executes; "
+                "a changed rule needs a new version and its own log"
+            )
+    m = rule.get("mapping") or {}
+    if not all(_num(m.get(k)) is not None for k in ("intercept", "slope")):
+        raise ForwardError("rule file has no finite mapping intercept and slope")
     return rule
 
 
@@ -330,39 +407,51 @@ class LiveMarket:
 
 
 def parse_live_market(raw: dict, run_ts: float) -> LiveMarket | None:
-    """Return the market if it passes the frozen universe filter at run_ts, else None."""
-    if not isinstance(raw, dict) or raw.get("closed") is True or raw.get("active") is False:
-        return None
-    try:
-        outcomes = _loads(raw.get("outcomes"))
-        tokens = _loads(raw.get("clobTokenIds"))
-    except (TypeError, ValueError):
-        return None
-    if not outcomes or [str(o).strip() for o in outcomes] != ["Yes", "No"]:
-        return None
-    if not tokens or len(tokens) != 2:
-        return None
+    """Return the market if it passes the frozen universe filter at run_ts, None if it is a
+    well-formed market outside the universe. Malformed data raises instead of being skipped."""
+    if not isinstance(raw, dict):
+        raise ForwardError(f"Gamma listing row is not an object: {str(raw)[:200]}")
+    mid = raw.get("id")
+    if isinstance(mid, bool) or not isinstance(mid, str | int) or str(mid).strip() == "":
+        raise ForwardError(f"Gamma listing row without a market id: {str(raw)[:200]}")
+    where = f"Gamma market {mid}"
+    active = _bool(raw, "active", where)
+    closed = _bool(raw, "closed", where)
+    outcomes = _json_list(raw, "outcomes", where)
+    end = _ts(raw, "endDate")
+    if end is None:
+        raise ForwardError(f"{where}: endDate missing or unparseable: {raw.get('endDate')!r}")
+    start = _ts(raw, "startDate") or _ts(raw, "createdAt")
+    if start is None:
+        raise ForwardError(f"{where}: neither startDate nor createdAt is a timestamp")
     volume = _num(raw.get("volumeNum"))
     if volume is None:
-        volume = _num(raw.get("volume")) or 0.0
+        volume = _num(raw.get("volume"))
+    if volume is None or isinstance(raw.get("volumeNum"), bool):
+        raise ForwardError(f"{where}: no numeric volumeNum or volume")
+    if closed or not active:
+        return None
+    if outcomes != ["Yes", "No"]:  # exactly as frozen, no normalising
+        return None
+    tokens = _json_list(raw, "clobTokenIds", where)
+    if len(tokens) != 2 or not all(isinstance(t, str) and t.strip() for t in tokens):
+        raise ForwardError(f"{where}: a Yes/No market needs two token ids, got {tokens!r}")
     if volume < MIN_VOLUME:
         return None
-    end = parse_ts(raw.get("endDate"))
-    start = parse_ts(raw.get("startDate")) or parse_ts(raw.get("createdAt"))
-    if end is None or start is None or end - start < MIN_LIFETIME_DAYS * DAY:
+    if end - start < MIN_LIFETIME_DAYS * DAY:
         return None
     lo = run_ts + HORIZON_DAYS * DAY
     if not (lo <= end < lo + WINDOW_DAYS * DAY):
         return None
     return LiveMarket(
-        market_id=str(raw["id"]),
+        market_id=str(mid),
         slug=str(raw.get("slug") or ""),
         question=str(raw.get("question") or ""),
         end_ts=end,
         end_date=iso(end),
         volume=volume,
-        yes_token=str(tokens[0]),
-        no_token=str(tokens[1]),
+        yes_token=tokens[0],
+        no_token=tokens[1],
         category_raw=raw.get("category"),
     )
 
@@ -393,44 +482,83 @@ def list_live_markets(client, run_ts: float) -> list[dict]:
 
 
 def fetch_live_history(client, token: str):
+    """Yes price history. A valid empty history is no history; anything else that is not a
+    history (missing token, error object, bad points) fails the run before anything is written."""
     t = p = np.array([])
     for fid in FIDELITIES:
         payload = client.get_json(
             f"{CLOB}/prices-history", {"market": token, "interval": "max", "fidelity": fid}
         )
-        if payload is None:
-            payload = {}
-        if not isinstance(payload, dict) or not isinstance(payload.get("history", []), list):
-            raise ForwardError(f"CLOB history returned garbage for {token}")
-        try:
-            t, p = parse_history(payload)
-        except (KeyError, TypeError, ValueError) as e:
-            raise ForwardError(f"CLOB history unparseable for {token}: {e}") from e
+        if not isinstance(payload, dict) or not isinstance(payload.get("history"), list):
+            raise ForwardError(f"CLOB history for {token} is not a history: {str(payload)[:200]}")
+        for x in payload["history"]:
+            ok = (
+                isinstance(x, dict) and isinstance(x.get("t"), int) and not isinstance(x["t"], bool)
+            )
+            if not ok or x["t"] <= 0 or _price(x.get("p")) is None or isinstance(x["p"], str):
+                raise ForwardError(f"CLOB history for {token} has a bad point: {str(x)[:200]}")
+        t, p = parse_history(payload)
         if len(t):
             break
     return t, p
 
 
+def _book_prices(book: dict, side: str, token: str) -> list[float]:
+    levels = book.get(side)
+    if not isinstance(levels, list):
+        raise ForwardError(f"CLOB book for {token}: {side} is not a list")
+    out = []
+    for x in levels:
+        v = _price(x.get("price")) if isinstance(x, dict) else None
+        if v is None:
+            raise ForwardError(f"CLOB book for {token}: bad {side} level {str(x)[:100]}")
+        out.append(v)
+    return [v for v in out if 0 < v < 1]
+
+
 def fetch_book(client, token: str) -> dict:
-    """Best bid / best ask / last trade for one token; missing values are None."""
+    """Best bid / best ask / last trade and the book's own timestamp for one token. A token
+    without an order book (404) gives all None; a malformed book fails the run."""
     book = client.get_json(f"{CLOB}/book", {"token_id": token})
     if book is None:
-        return {"bid": None, "ask": None, "last": None}
+        return {"bid": None, "ask": None, "last": None, "ts": None}
     if not isinstance(book, dict):
-        raise ForwardError(f"CLOB book returned garbage for {token}")
-    bids = [_num(x.get("price")) for x in book.get("bids") or [] if isinstance(x, dict)]
-    asks = [_num(x.get("price")) for x in book.get("asks") or [] if isinstance(x, dict)]
-    bids = [b for b in bids if b is not None and 0 < b < 1]
-    asks = [a for a in asks if a is not None and 0 < a < 1]
+        raise ForwardError(f"CLOB book returned garbage for {token}: {str(book)[:200]}")
+    if str(book.get("asset_id")) != token:
+        raise ForwardError(f"CLOB book for {token} is for {book.get('asset_id')!r}")
+    ms = _num(book.get("timestamp"))
+    if ms is None or ms <= 0:
+        raise ForwardError(f"CLOB book for {token} has no timestamp: {book.get('timestamp')!r}")
+    bids, asks = _book_prices(book, "bids", token), _book_prices(book, "asks", token)
+    last = book.get("last_trade_price")
+    if last in (None, ""):
+        last = None
+    elif _price(last) is None:
+        raise ForwardError(f"CLOB book for {token}: bad last_trade_price {last!r}")
+    else:
+        last = _price(last)
     return {
         "bid": max(bids) if bids else None,
         "ask": min(asks) if asks else None,
-        "last": _num(book.get("last_trade_price")),
+        "last": last,
+        "ts": ms / 1000.0,
     }
 
 
-def fetch_category(client, m: LiveMarket) -> str:
-    raw = client.get_json(f"{GAMMA}/markets/{m.market_id}", {"include_tag": "true"}) or {}
+def fetch_market(client, market_id: str, params: dict | None = None) -> dict:
+    """Gamma market detail, checked to be the requested market with a boolean closed flag."""
+    raw = client.get_json(f"{GAMMA}/markets/{market_id}", params or {})
+    if raw is None:
+        raise ForwardError(f"Gamma has no market {market_id}")
+    if not isinstance(raw, dict):
+        raise ForwardError(f"Gamma market {market_id} payload is garbage: {str(raw)[:200]}")
+    if str(raw.get("id")) != market_id:
+        raise ForwardError(f"asked Gamma for market {market_id}, got {raw.get('id')!r}")
+    _bool(raw, "closed", f"Gamma market {market_id}")
+    return raw
+
+
+def market_category(raw: dict, m: LiveMarket) -> str:
     labels = [t.get("label") for t in (raw.get("tags") or []) if isinstance(t, dict)]
     return normalise_category([m.category_raw, *labels])
 
@@ -471,23 +599,42 @@ def write_atomic(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
-def check_chain(log_dir: Path) -> None:
-    """picks.csv and results.csv must still hash to what the last run recorded."""
-    runs = read_rows(log_dir / "runs.csv")
+def check_chain(log_dir: Path, rule_sha: str) -> None:
+    """Before any network call: a log with no recorded run must be empty, and an established
+    log must have all its files, hashing to what the last run recorded, under the same rule."""
+    files = {k: log_dir / f"{k}.csv" for k in (*HASHED, "runs")}
+    runs = read_rows(files["runs"])
     if not runs:
+        present = [p.name for p in (*files.values(), log_dir / "summary.json") if p.exists()]
+        if present:
+            raise ForwardError(
+                f"{log_dir} has {present} but no recorded run; refusing to start over"
+            )
         return
-    for name in ("picks", "results"):
-        path = log_dir / f"{name}.csv"
-        cur = sha256_file(path) if path.exists() else ""
-        if runs[-1][f"{name}_sha256"] != cur:
+    for name in HASHED:
+        path = files[name]
+        if not path.exists():
+            raise ForwardError(f"{name}.csv is missing from an established log")
+        if runs[-1].get(f"{name}_sha256") != sha256_file(path):
             raise ForwardError(f"{name}.csv changed since the last recorded run (sha256 mismatch)")
+    bad = {r.get("rule_sha256") for r in runs} - {rule_sha}
+    if bad:
+        raise ForwardError(
+            f"this log was written under rule sha256 {sorted(map(str, bad))}, not {rule_sha}; "
+            "a different rule file needs its own log"
+        )
 
 
 # ---------------------------------------------------------------- pick
 
 
-def make_picks(client, rule: dict, run_ts: float, seen_ids: set[str], log=print):
-    """Scan, filter and decide. Returns (stats, pick_rows, seen_rows)."""
+def make_picks(client, rule: dict, run_ts: float, seen_ids: set[str], log=print, clock=None):
+    """Scan, filter and decide. Returns (stats, pick_rows, seen_rows).
+
+    run_ts fixes the eligibility window. Each market gets its own decision time from clock():
+    its price is the last history point at or before that time, and the book snapshots and
+    the still-open check come after it. Without a clock every decision time is run_ts."""
+    clock = clock or (lambda: run_ts)
     raw = list_live_markets(client, run_ts)
     eligible = [m for m in (parse_live_market(r, run_ts) for r in raw) if m]
     uniq = {m.market_id: m for m in eligible}
@@ -495,8 +642,9 @@ def make_picks(client, rule: dict, run_ts: float, seen_ids: set[str], log=print)
     picks, seen = [], []
     stamp = iso(run_ts)
     for m in new:
+        decision_ts = clock()
         t, p = fetch_live_history(client, m.yes_token)
-        got = price_at_horizon(t, p, int(run_ts), 0) if len(t) else None
+        got = price_at_horizon(t, p, int(decision_ts), 0) if len(t) else None
         if got is None:
             seen.append({"first_seen_utc": stamp, "market_id": m.market_id, "decision": "no_price"})
             continue
@@ -506,13 +654,18 @@ def make_picks(client, rule: dict, run_ts: float, seen_ids: set[str], log=print)
             seen.append({"first_seen_utc": stamp, "market_id": m.market_id, "decision": "no_bet"})
             continue
         yes, no = fetch_book(client, m.yes_token), fetch_book(client, m.no_token)
+        detail = fetch_market(client, m.market_id, {"include_tag": "true"})
+        if detail["closed"] or detail.get("active") is not True:
+            seen.append({"first_seen_utc": stamp, "market_id": m.market_id, "decision": "closed"})
+            continue
         picks.append(
             {
-                "pick_time_utc": stamp,
+                "run_time_utc": stamp,
+                "decision_time_utc": iso(decision_ts),
                 "market_id": m.market_id,
                 "slug": m.slug,
                 "question": m.question,
-                "category": fetch_category(client, m),
+                "category": market_category(detail, m),
                 "end_date": m.end_date,
                 "volume_at_pick": _fmt(m.volume, 2),
                 "price": _fmt(price),
@@ -522,9 +675,11 @@ def make_picks(client, rule: dict, run_ts: float, seen_ids: set[str], log=print)
                 "no_bid": _fmt(no["bid"]),
                 "no_ask": _fmt(no["ask"]),
                 "last_trade": _fmt(yes["last"]),
+                "yes_book_ts": iso(yes["ts"]) if yes["ts"] else "",
+                "no_book_ts": iso(no["ts"]) if no["ts"] else "",
                 "p_hat": _fmt(p_hat),
                 "side": side,
-                "ev": _fmt(ev),
+                "ev": repr(float(ev)),  # full precision: thresholds are re-applied to this
                 "rule_version": rule["version"],
             }
         )
@@ -533,7 +688,8 @@ def make_picks(client, rule: dict, run_ts: float, seen_ids: set[str], log=print)
     log(
         f"scanned={len(raw)} eligible={len(uniq)} already_seen={len(uniq) - len(new)} "
         f"new_picks={len(picks)} no_bet={sum(s['decision'] == 'no_bet' for s in seen)} "
-        f"no_price={sum(s['decision'] == 'no_price' for s in seen)}"
+        f"no_price={sum(s['decision'] == 'no_price' for s in seen)} "
+        f"closed={sum(s['decision'] == 'closed' for s in seen)}"
     )
     return stats, picks, seen
 
@@ -541,29 +697,38 @@ def make_picks(client, rule: dict, run_ts: float, seen_ids: set[str], log=print)
 # ---------------------------------------------------------------- score
 
 
-def settle(raw: dict | None, now_ts: float) -> tuple[str, int | None, str]:
-    """(status, outcome, resolved_time) for one market payload."""
-    if not isinstance(raw, dict) or "closed" not in raw:
+def settle(raw: dict | None, now_ts: float) -> tuple[str, int | None, str, str]:
+    """(status, outcome, resolved_time, resolved_time_source) for one market payload.
+
+    resolved_time is Gamma's closedTime; without one it is the time of the run that first
+    observed the settlement, marked "observed". Malformed payloads fail the run."""
+    if not isinstance(raw, dict):
         raise ForwardError(f"Gamma market payload is garbage: {str(raw)[:200]}")
-    if raw.get("closed") is not True:
-        return "open", None, ""
-    closed_ts = parse_ts(raw.get("closedTime")) or parse_ts(raw.get("endDate"))
-    when = iso(closed_ts) if closed_ts else iso(now_ts)
-    try:
-        prices = [float(x) for x in _loads(raw.get("outcomePrices"))]
-    except (TypeError, ValueError):
-        prices = []
-    if len(prices) == 2:
-        y, n = prices
-        if y >= 1 - CLEAN_TOL and n <= CLEAN_TOL:
-            return "resolved", 1, when
-        if y <= CLEAN_TOL and n >= 1 - CLEAN_TOL:
-            return "resolved", 0, when
+    where = f"Gamma market {raw.get('id')}"
+    if not _bool(raw, "closed", where):
+        return "open", None, "", ""
+    if _json_list(raw, "outcomes", where) != ["Yes", "No"]:
+        raise ForwardError(f"{where}: outcomes are no longer exactly Yes/No")
+    prices = [_price(x) for x in _json_list(raw, "outcomePrices", where)]
+    if len(prices) != 2 or None in prices:
+        raise ForwardError(f"{where}: outcomePrices is not two prices in [0, 1]")
+    closed_ts = None
+    if raw.get("closedTime") not in (None, ""):
+        closed_ts = _ts(raw, "closedTime")
+        if closed_ts is None or closed_ts > now_ts + CLOCK_SLACK_S:
+            raise ForwardError(f"{where}: bad closedTime {raw.get('closedTime')!r}")
+    when, source = (iso(closed_ts), "closedTime") if closed_ts else (iso(now_ts), "observed")
+    y, n = prices
+    if y >= 1 - CLEAN_TOL and n <= CLEAN_TOL:
+        return "resolved", 1, when, source
+    if y <= CLEAN_TOL and n >= 1 - CLEAN_TOL:
+        return "resolved", 0, when, source
     settled = str(raw.get("umaResolutionStatus") or "").lower() == "resolved"
-    aged = closed_ts is not None and now_ts - closed_ts >= VOID_GRACE_DAYS * DAY
+    closed_since = closed_ts or _ts(raw, "endDate")  # grace only; never used as resolved_time
+    aged = closed_since is not None and now_ts - closed_since >= VOID_GRACE_DAYS * DAY
     if settled or aged:
-        return "void", None, when
-    return "open", None, ""  # closed but not final yet: check again next run
+        return "void", None, when, source
+    return "open", None, "", ""  # closed but not final yet: check again next run
 
 
 def pick_pnl(pick: dict, outcome: int, rule: dict) -> tuple[float, float | None]:
@@ -587,23 +752,21 @@ def score_picks(client, rule: dict, picks: list[dict], done_ids: set[str], now_t
     for pk in picks:
         if pk["market_id"] in done_ids:
             continue
-        raw = client.get_json(f"{GAMMA}/markets/{pk['market_id']}", {})
-        if raw is None:
-            raise ForwardError(f"Gamma has no market {pk['market_id']}")
-        status, outcome, when = settle(raw, now_ts)
+        raw = fetch_market(client, pk["market_id"])
+        status, outcome, when, source = settle(raw, now_ts)
         if status == "open":
             continue
+        row = {"market_id": pk["market_id"], "resolved_time": when}
+        row["resolved_time_source"] = source
         if status == "void":
             rows.append(
-                {"market_id": pk["market_id"], "resolved_time": when, "status": "void"}
-                | {"outcome": "", "pnl_primary": "", "pnl_at_ask": ""}
+                row | {"status": "void", "outcome": "", "pnl_primary": "", "pnl_at_ask": ""}
             )
             continue
         prim, at_ask = pick_pnl(pk, outcome, rule)
         rows.append(
-            {
-                "market_id": pk["market_id"],
-                "resolved_time": when,
+            row
+            | {
                 "outcome": outcome,
                 "status": "resolved",
                 "pnl_primary": _fmt(prim),
@@ -712,19 +875,28 @@ def run(
     client=None,
     now_ts: float | None = None,
     log=print,
+    clock=None,
 ) -> dict:
-    """Score, then pick; write all log files at the end (or nothing on --dry-run)."""
+    """Score, then pick; write all log files at the end (or nothing on --dry-run).
+
+    now_ts is the run time (eligibility window, scoring); clock gives each market's decision
+    time (the real clock live; fixed at now_ts when a test passes now_ts without a clock)."""
     log_dir = Path(log_dir)
     rule = load_rule(rule_path)
     rule_sha = sha256_file(rule_path)
     client = client or LiveClient()
-    now_ts = time.time() if now_ts is None else now_ts
-    paths = {k: log_dir / f"{k}.csv" for k in ("picks", "results", "seen", "runs")}
-    check_chain(log_dir)
+    if now_ts is None:
+        now_ts = time.time()
+        clock = clock or time.time
+    elif clock is None:
+        fixed = now_ts
+        clock = lambda: fixed  # noqa: E731
+    paths = {k: log_dir / f"{k}.csv" for k in (*HASHED, "runs")}
+    # verify the whole log against the last run and this rule before any network call
+    check_chain(log_dir, rule_sha)
     picks = read_rows(paths["picks"])
     results = read_rows(paths["results"])
     seen_rows = read_rows(paths["seen"])
-    # verify the guard on the current files before any network call
     for k, cols in (("picks", PICK_COLS), ("results", RESULT_COLS), ("seen", SEEN_COLS)):
         append_only_text(paths[k], cols, [])
 
@@ -738,8 +910,9 @@ def run(
     new_seen: list[dict] = []
     if do_pick:
         seen_ids = {r["market_id"] for r in seen_rows} | {p["market_id"] for p in picks}
-        stats, new_picks, new_seen = make_picks(client, rule, now_ts, seen_ids, log)
-    stats["newly_resolved"] = len(new_results)
+        stats, new_picks, new_seen = make_picks(client, rule, now_ts, seen_ids, log, clock)
+    stats["newly_resolved"] = sum(r["status"] == "resolved" for r in new_results)
+    stats["newly_void"] = sum(r["status"] == "void" for r in new_results)
     out = {"stats": stats, "new_picks": new_picks, "new_results": new_results}
     if dry_run:
         return out
@@ -750,8 +923,8 @@ def run(
         "results": append_only_text(paths["results"], RESULT_COLS, new_results),
         "seen": append_only_text(paths["seen"], SEEN_COLS, new_seen),
     }
-    run_row = {"run_time_utc": iso(now_ts), **stats}
-    for name in ("picks", "results"):
+    run_row = {"run_time_utc": iso(now_ts), **stats, "rule_sha256": rule_sha}
+    for name in HASHED:
         run_row[f"{name}_sha256"] = hashlib.sha256(texts[name].encode()).hexdigest()
     texts["runs"] = append_only_text(paths["runs"], RUN_COLS, [run_row])
     summary = summarise(picks + new_picks, results + new_results, rule, rule_sha, now_ts)
