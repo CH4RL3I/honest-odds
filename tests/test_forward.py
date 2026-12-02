@@ -122,8 +122,10 @@ def test_reference_mismatch_fails():
 
 def test_committed_rule_matches_freeze(rule):
     committed = json.loads((ROOT / "forward/rule.json").read_text())
-    rule = dict(rule, frozen_at=committed["frozen_at"])
-    assert committed == json.loads(json.dumps(rule))
+    rule = json.loads(json.dumps(dict(rule, frozen_at=committed["frozen_at"])))
+    for k in ("intercept", "slope"):  # last-bit BLAS differences across platforms
+        assert committed["mapping"].pop(k) == pytest.approx(rule["mapping"].pop(k), rel=1e-12)
+    assert committed == rule
 
 
 # ---------------------------------------------------------------- universe
