@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "frozen_at": "2026-12-02",
+  "description": "Paper-trading forward test of the study's 7-day logistic recalibration rule on live Polymarket markets. Not trading advice. Any change is a new version with its own track record.",
+  "mapping": {
+    "form": "p_hat = expit(intercept + slope * logit(clip(price, 0.01, 0.99)))",
+    "intercept": 0.30178070305837335,
+    "slope": 1.0908493053823594,
+    "n": 2863,
+    "fitted_on": "data/sample.parquet, all markets, horizon_days == 7 (pmcal.metrics.fit_recalibration)",
+    "data_sha256": "4e74fa99c32663e7b0c306251cc48c8e0e22805a12f511fac3a2597cf534931d"
+  },
+  "decision": {
+    "side": "Yes or No, whichever has the higher model expected profit per contract after costs (pmcal.strategy.expected_and_realised_pnl; ties go to Yes)",
+    "primary_threshold": 0.0,
+    "bet_when": "ev > primary_threshold",
+    "report_thresholds": [
+      0.0,
+      0.02,
+      0.05
+    ],
+    "report_thresholds_note": "subsets of the same picks filtered on the stored ev, never separate picks",
+    "stake": "one contract per pick"
+  },
+  "costs": {
+    "half_spread": 0.01,
+    "fee_on_profit": 0.02,
+    "note": "primary track: entry at price + half_spread, fee on winnings only"
+  },
+  "universe": {
+    "source": "Gamma /markets/keyset, active=true, closed=false",
+    "outcomes": [
+      "Yes",
+      "No"
+    ],
+    "min_volume_usd": 20000.0,
+    "volume_field": "volumeNum (fallback volume), lifetime volume to date",
+    "min_lifetime_days": 31.0,
+    "lifetime": "endDate - startDate (fallback createdAt)",
+    "end_date_window_days": [
+      7.0,
+      8.0
+    ],
+    "window": "endDate in [run_time + 7 days, run_time + 8 days)",
+    "once_per_market": "a market is decided once, on the first run that sees it eligible"
+  },
+  "price": {
+    "primary": "Yes price from CLOB /prices-history (interval=max, fidelity 720, fallback 60), last point at or before pick time",
+    "fidelities": [
+      720,
+      60
+    ],
+    "max_stale_days": 2.0,
+    "stale": "no pick if the last point is older than max_stale_days",
+    "secondary": "CLOB /book best bid and best ask for the Yes and No tokens at pick time, and the last trade price",
+    "at_ask_track": "buy the chosen side at its best ask, fee on winnings, no extra half-spread; missing ask -> n/a"
+  },
+  "outcome": {
+    "rule": "market closed and final Yes price within clean_tol of 1 -> outcome 1, of 0 -> outcome 0; closed otherwise -> void (excluded from scores, listed); not closed -> open",
+    "clean_tol": 0.01,
+    "void_when": "closed, unclean price, and umaResolutionStatus == resolved or closed for at least 7 days"
+  },
+  "evaluation": {
+    "first_verdict_after_resolved_picks": 300,
+    "counted_at_threshold": 0.0,
+    "before": "status interim",
+    "early_stop": false,
+    "rule_changes": "none; a change is a new rule version with its own track record",
+    "ci": "percentile bootstrap of mean pnl per contract (pmcal.metrics.bootstrap_ci, 2000 draws, seed 0)"
+  },
+  "study_reference": {
+    "source": "docs/results.md, section 4, horizon 7, 1c spread + 2% fee, threshold 0.00",
+    "n_test_markets": 1117,
+    "n_bets": 283,
+    "hit_rate": 0.594,
+    "mean_pnl": 0.0471,
+    "ci_lo": -0.0015,
+    "ci_hi": 0.0988,
+    "roi": 0.087,
+    "total_pnl": 13.34
+  }
+}
