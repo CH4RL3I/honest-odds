@@ -58,18 +58,22 @@ class FakeClient:
         self.markets = markets or {}
         self.calls = []
 
+    def get_status_json(self, url, params):
+        if url.endswith("/book"):
+            self.calls.append((url, params))
+            tok = params["token_id"]
+            b = self.books.get(tok)
+            if b is None:
+                return fw.NO_BOOK  # what the live CLOB answers for a token without a book
+            return 200, {"asset_id": tok, "timestamp": str((NOW - 30) * 1000)} | b
+        return 200, self.get_json(url, params)
+
     def get_json(self, url, params, cache_key=None):
         self.calls.append((url, params))
         if url.endswith("/markets/keyset"):
             return {"markets": self.listing}
         if url.endswith("/prices-history"):
             return {"history": self.history.get(params["market"], [])}
-        if url.endswith("/book"):
-            tok = params["token_id"]
-            b = self.books.get(tok)
-            if b is None:
-                return None  # what LiveClient returns for a 404 (no order book)
-            return {"asset_id": tok, "timestamp": str((NOW - 30) * 1000)} | b
         if "/markets/" in url:
             mid = url.rsplit("/", 1)[1]
             return self.markets.get(
@@ -451,10 +455,13 @@ def test_live_client_status_handling(monkeypatch):  # F02
 
     c = _live_client(handler)
     assert c.get_json("https://h/ok", {}) == {"ok": 1}
-    assert c.get_json("https://h/missing", {}) is None
+    assert c.get_status_json("https://h/missing", {}) == (404, {"error": "x"})
+    with pytest.raises(fw.ForwardError, match="404"):
+        c.get_json("https://h/missing", {})
+    assert c.get_status_json("https://h/bad", {}) == (400, {"error": "x"})
     with pytest.raises(fw.ForwardError, match="400"):
         c.get_json("https://h/bad", {})
-    assert calls.count("/bad") == 1  # a bad request is not retried
+    assert calls.count("/bad") == 2  # a bad request is answered at once, never retried
     with pytest.raises(fw.ForwardError, match="503"):
         c.get_json("https://h/down", {})
     assert calls.count("/down") == 2
@@ -489,19 +496,22 @@ def test_valid_empty_history_is_no_price(rule):  # F02
     assert picks == [] and seen[0]["decision"] == "no_price"
 
 
-def test_book_missing_vs_malformed():  # F02
+def test_book_missing_vs_malformed():  # F02, R2-02
     ok = {"asset_id": "t", "timestamp": "1800000000000", "bids": [], "asks": []}
 
     class C:
-        def __init__(self, book):
-            self.book = book
+        def __init__(self, book, status=200):
+            self.answer = (status, book)
 
-        def get_json(self, url, params, cache_key=None):
-            return self.book
+        def get_status_json(self, url, params):
+            return self.answer
 
-    assert fw.fetch_book(C(None), "t") == {"bid": None, "ask": None, "last": None, "ts": None}
+    missing = {"bid": None, "ask": None, "last": None, "ts": None}
+    assert fw.fetch_book(C(fw.NO_BOOK[1], 404), "t") == missing
     assert fw.fetch_book(C(ok), "t")["ts"] == NOW
     for bad in (
+        None,  # 200 with a JSON null body
+        [],
         {"error": "x"},
         ok | {"asset_id": "other"},
         ok | {"timestamp": None},
@@ -512,6 +522,33 @@ def test_book_missing_vs_malformed():  # F02
     ):
         with pytest.raises(fw.ForwardError):
             fw.fetch_book(C(bad), "t")
+    for status, body in ((404, {"error": "other"}), (404, "Not Found"), (400, fw.NO_BOOK[1])):
+        with pytest.raises(fw.ForwardError, match=f"HTTP {status}"):
+            fw.fetch_book(C(body, status), "t")
+
+
+@pytest.mark.parametrize(
+    "status,body,missing",
+    [
+        (404, {"error": "No orderbook exists for the requested token id"}, True),
+        (404, {"error": "not found"}, False),
+        (400, {"error": "Invalid token id"}, False),
+        (200, "null", False),
+        (200, "[]", False),
+    ],
+)
+def test_book_through_live_client(status, body, missing):  # R2-02
+    def handler(req):
+        if isinstance(body, str):
+            return httpx.Response(status, text=body)
+        return httpx.Response(status, json=body)
+
+    c = _live_client(handler)
+    if missing:
+        assert fw.fetch_book(c, "t") == {"bid": None, "ask": None, "last": None, "ts": None}
+    else:
+        with pytest.raises(fw.ForwardError, match="CLOB book"):
+            fw.fetch_book(c, "t")
 
 
 def test_malformed_listing_fails_the_run(tmp_path):  # F03
@@ -549,7 +586,7 @@ def test_malformed_settlement_fails(rule):  # F03
     ):
         with pytest.raises(fw.ForwardError):
             fw.score_picks(FakeClient([], markets={"1": bad}), rule, pk, set(), NOW)
-    with pytest.raises(fw.ForwardError, match="no market"):
+    with pytest.raises(fw.ForwardError, match="garbage"):  # a 200 with a JSON null body
         fw.score_picks(FakeClient([], markets={"1": None}), rule, pk, set(), NOW)
 
 
@@ -591,7 +628,7 @@ def test_decision_time_and_book_time(rule):  # F05
     _, picks, _ = fw.make_picks(c, rule, NOW, set(), clock=lambda: NOW + 600, **QUIET)
     p = picks[0]
     assert float(p["price"]) == 0.4 and p["price_ts"] == iso(NOW + 300)
-    assert p["run_time_utc"] == iso(NOW) and p["decision_time_utc"] == iso(NOW + 600)
+    assert p["run_time_utc"] == iso(NOW) and p["pick_time_utc"] == iso(NOW + 600)
     assert p["yes_book_ts"] == iso(NOW - 30) and p["no_book_ts"] == iso(NOW - 30)
     # closed between listing and recording: no pick, decided once
     c.markets = {"1": {"id": "1", "active": True, "closed": True}}
@@ -693,3 +730,113 @@ def test_void_not_counted_as_resolved(rule, tmp_path):  # F11
     last = fw.read_rows(tmp_path / "runs.csv")[-1]
     assert (last["newly_resolved"], last["newly_void"]) == ("1", "1")
     assert last["rule_sha256"] == fw.sha256_file(RULE)
+
+
+# ---------------------------------------------------------------- review round 2
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        {"id": "1", "closed": False, "tags": []},  # active missing
+        {"id": "1", "active": "true", "closed": False, "tags": []},
+        {"id": "1", "active": True, "closed": "false", "tags": []},
+        {"id": "2", "active": True, "closed": False, "tags": []},
+    ],
+)
+def test_malformed_pick_detail_fails_the_run(rule, tmp_path, detail):  # R2-01
+    c = _client(rule, {1: 0.40})
+    c.markets = {"1": detail}
+    with pytest.raises(fw.ForwardError):
+        fw.run(tmp_path, RULE, client=c, now_ts=NOW, **QUIET)
+    assert list(tmp_path.iterdir()) == []  # never recorded as "closed"
+
+
+def test_settlement_judged_at_observation_time(rule, tmp_path):  # R2-03
+    rp = RULE
+    c = _client(rule, {1: 0.40, 2: 0.40})
+    fw.run(tmp_path, rp, client=c, now_ts=NOW, **QUIET)
+    start = NOW + 9 * DAY
+    c.listing = []
+    no_ct = {k: v for k, v in closed([0, 1]).items() if k != "closedTime"}
+    c.markets = {
+        # closed ten minutes into a run that started at `start`, seen at start + 11 min
+        "1": closed([1, 0], closed_time=start + 600) | {"id": "1"},
+        "2": no_ct | {"id": "2"},
+    }
+    ticks = iter([start + 660, start + 720])
+    out = fw.run(tmp_path, rp, client=c, now_ts=start, clock=lambda: next(ticks), **QUIET)
+    by = {r["market_id"]: r for r in out["new_results"]}
+    assert by["1"]["resolved_time"] == iso(start + 600)
+    assert by["1"]["resolved_time_source"] == "closedTime"
+    assert by["2"]["resolved_time"] == iso(start + 720)
+    assert by["2"]["resolved_time_source"] == "observed"
+    assert fw.read_rows(tmp_path / "runs.csv")[-1]["run_time_utc"] == iso(start)
+
+
+def test_published_picks_header(rule, tmp_path):  # R2-04
+    fw.run(tmp_path, RULE, client=_client(rule, {1: 0.40}), now_ts=NOW, **QUIET)
+    header = (tmp_path / "picks.csv").read_text().splitlines()[0]
+    assert header == (
+        "pick_time_utc,run_time_utc,market_id,slug,question,category,end_date,volume_at_pick,"
+        "price,price_ts,yes_bid,yes_ask,no_bid,no_ask,last_trade,yes_book_ts,no_book_ts,"
+        "p_hat,side,ev,rule_version"
+    )
+    row = fw.read_rows(tmp_path / "picks.csv")[0]
+    assert row["pick_time_utc"] == iso(NOW) == row["run_time_utc"]
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("form", "p_hat = expit(intercept + slope * logit(clip(price, 0.001, 0.999)))"),
+        ("fitted_on", "data/other.parquet, all markets, horizon_days == 7"),
+        ("n", "2863"),
+        ("data_sha256", "x"),
+        ("extra", 1),
+    ],
+)
+def test_mapping_text_bound_to_code(tmp_path, key, value):  # R2-05
+    r = json.loads(RULE.read_text())
+    r["mapping"][key] = value  # coefficients unchanged
+    other = tmp_path / "rule.json"
+    other.write_text(json.dumps(r))
+    with pytest.raises(fw.ForwardError, match="mapping"):
+        fw.load_rule(other)
+    c = FakeClient([])
+    with pytest.raises(fw.ForwardError, match="mapping"):
+        fw.run(tmp_path / "log", other, client=c, now_ts=NOW, **QUIET)  # empty log, first run
+    assert c.calls == [] and not (tmp_path / "log").exists()
+
+
+def test_missing_summary_fails_before_network(rule, tmp_path):  # R2-06
+    fw.run(tmp_path, RULE, client=_client(rule, {1: 0.40}), now_ts=NOW, **QUIET)
+    (tmp_path / "summary.json").unlink()
+    c = _client(rule, {1: 0.40})
+    with pytest.raises(fw.ForwardError, match="summary.json is missing"):
+        fw.run(tmp_path, RULE, client=c, now_ts=NOW + 600, **QUIET)
+    assert c.calls == []
+
+
+def test_malformed_volume_and_labels(tmp_path):  # R2-07
+    end = NOW + 7 * DAY + 3600
+    bool_volume = raw_market(1, end)  # volumeNum absent, volume a boolean
+    del bool_volume["volumeNum"]
+    bool_volume["volume"] = True
+    list_volume = raw_market(2, end, volumeNum=[50_000])
+    null_labels = raw_market(3, end, outcomes=(None, None))
+    num_labels = raw_market(4, end, outcomes=(1, 0))
+    for row in (bool_volume, list_volume, null_labels, num_labels):
+        with pytest.raises(fw.ForwardError):
+            fw.parse_live_market(row, NOW)
+        with pytest.raises(fw.ForwardError):
+            fw.run(tmp_path, RULE, client=FakeClient([row]), now_ts=NOW, **QUIET)
+        assert list(tmp_path.iterdir()) == []
+    # well-formed markets outside the universe are still plain exclusions
+    three = raw_market(5, end, outcomes=("Yes", "No", "Maybe"))
+    three["clobTokenIds"] = json.dumps(["a", "b", "c"])
+    assert fw.parse_live_market(three, NOW) is None
+    str_volume = raw_market(6, end)
+    del str_volume["volumeNum"]
+    str_volume["volume"] = "50000.5"
+    assert fw.parse_live_market(str_volume, NOW).volume == 50000.5
