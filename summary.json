@@ -2,7 +2,7 @@
   "status": "interim",
   "resolved_toward_verdict": 0,
   "verdict_after": 300,
-  "last_run_utc": "2026-12-05T15:45:41Z",
+  "last_run_utc": "2026-12-06T15:46:54Z",
   "rule_version": 1,
   "rule_sha256": "ac433966c4331b5b1f93f22018b574682c0f4002d50d60ec20cf7863c3e03450",
   "frozen_at": "2026-12-02",
