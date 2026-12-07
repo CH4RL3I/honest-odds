@@ -2,7 +2,7 @@
   "status": "interim",
   "resolved_toward_verdict": 0,
   "verdict_after": 300,
-  "last_run_utc": "2026-12-06T15:46:54Z",
+  "last_run_utc": "2026-12-07T19:50:37Z",
   "rule_version": 1,
   "rule_sha256": "ac433966c4331b5b1f93f22018b574682c0f4002d50d60ec20cf7863c3e03450",
   "frozen_at": "2026-12-02",
@@ -11,8 +11,8 @@
     "primary": {
       "0.00": {
         "threshold": 0.0,
-        "n_picks": 14,
-        "n_open": 14,
+        "n_picks": 20,
+        "n_open": 20,
         "n_resolved": 0,
         "n_void": 0,
         "n_na": 0,
@@ -26,8 +26,8 @@
       },
       "0.02": {
         "threshold": 0.02,
-        "n_picks": 7,
-        "n_open": 7,
+        "n_picks": 9,
+        "n_open": 9,
         "n_resolved": 0,
         "n_void": 0,
         "n_na": 0,
@@ -41,8 +41,8 @@
       },
       "0.05": {
         "threshold": 0.05,
-        "n_picks": 2,
-        "n_open": 2,
+        "n_picks": 3,
+        "n_open": 3,
         "n_resolved": 0,
         "n_void": 0,
         "n_na": 0,
@@ -58,8 +58,8 @@
     "at_ask": {
       "0.00": {
         "threshold": 0.0,
-        "n_picks": 14,
-        "n_open": 14,
+        "n_picks": 20,
+        "n_open": 20,
         "n_resolved": 0,
         "n_void": 0,
         "n_na": 0,
@@ -73,8 +73,8 @@
       },
       "0.02": {
         "threshold": 0.02,
-        "n_picks": 7,
-        "n_open": 7,
+        "n_picks": 9,
+        "n_open": 9,
         "n_resolved": 0,
         "n_void": 0,
         "n_na": 0,
@@ -88,8 +88,8 @@
       },
       "0.05": {
         "threshold": 0.05,
-        "n_picks": 2,
-        "n_open": 2,
+        "n_picks": 3,
+        "n_open": 3,
         "n_resolved": 0,
         "n_void": 0,
         "n_na": 0,
