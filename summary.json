@@ -1,8 +1,8 @@
 {
   "status": "interim",
-  "resolved_toward_verdict": 0,
+  "resolved_toward_verdict": 6,
   "verdict_after": 300,
-  "last_run_utc": "2026-12-08T18:42:45Z",
+  "last_run_utc": "2026-12-09T21:16:47Z",
   "rule_version": 1,
   "rule_sha256": "ac433966c4331b5b1f93f22018b574682c0f4002d50d60ec20cf7863c3e03450",
   "frozen_at": "2026-12-02",
@@ -12,94 +12,130 @@
       "0.00": {
         "threshold": 0.0,
         "n_picks": 23,
-        "n_open": 23,
-        "n_resolved": 0,
+        "n_open": 17,
+        "n_resolved": 6,
         "n_void": 0,
         "n_na": 0,
-        "mean_pnl": null,
-        "ci_lo": null,
-        "ci_hi": null,
-        "hit_rate": null,
-        "roi": null,
-        "total_pnl": 0.0,
-        "cumulative": []
+        "mean_pnl": 0.015445000000000006,
+        "ci_lo": -0.23496750000000002,
+        "ci_hi": 0.2815,
+        "hit_rate": 0.5,
+        "roi": 0.03208239570711443,
+        "total_pnl": 0.09267000000000003,
+        "cumulative": [
+          {
+            "date": "2026-12-09",
+            "cum_pnl": 0.09267000000000003,
+            "n": 6
+          }
+        ]
       },
       "0.02": {
         "threshold": 0.02,
         "n_picks": 9,
-        "n_open": 9,
-        "n_resolved": 0,
+        "n_open": 5,
+        "n_resolved": 4,
         "n_void": 0,
         "n_na": 0,
-        "mean_pnl": null,
-        "ci_lo": null,
-        "ci_hi": null,
-        "hit_rate": null,
-        "roi": null,
-        "total_pnl": 0.0,
-        "cumulative": []
+        "mean_pnl": 0.055525000000000005,
+        "ci_lo": -0.3275,
+        "ci_hi": 0.43855,
+        "hit_rate": 0.5,
+        "roi": 0.12619318181818182,
+        "total_pnl": 0.22210000000000002,
+        "cumulative": [
+          {
+            "date": "2026-12-09",
+            "cum_pnl": 0.22210000000000002,
+            "n": 4
+          }
+        ]
       },
       "0.05": {
         "threshold": 0.05,
         "n_picks": 3,
-        "n_open": 3,
-        "n_resolved": 0,
+        "n_open": 1,
+        "n_resolved": 2,
         "n_void": 0,
         "n_na": 0,
-        "mean_pnl": null,
-        "ci_lo": null,
-        "ci_hi": null,
-        "hit_rate": null,
-        "roi": null,
-        "total_pnl": 0.0,
-        "cumulative": []
+        "mean_pnl": 0.43855,
+        "ci_lo": 0.3773,
+        "ci_hi": 0.4998,
+        "hit_rate": 1.0,
+        "roi": 0.7937556561085973,
+        "total_pnl": 0.8771,
+        "cumulative": [
+          {
+            "date": "2026-12-09",
+            "cum_pnl": 0.8771,
+            "n": 2
+          }
+        ]
       }
     },
     "at_ask": {
       "0.00": {
         "threshold": 0.0,
         "n_picks": 23,
-        "n_open": 23,
-        "n_resolved": 0,
+        "n_open": 17,
+        "n_resolved": 6,
         "n_void": 0,
         "n_na": 0,
-        "mean_pnl": null,
-        "ci_lo": null,
-        "ci_hi": null,
-        "hit_rate": null,
-        "roi": null,
-        "total_pnl": 0.0,
-        "cumulative": []
+        "mean_pnl": 0.0042200000000000015,
+        "ci_lo": -0.25284666666666666,
+        "ci_hi": 0.27636,
+        "hit_rate": 0.5,
+        "roi": 0.008565629228687418,
+        "total_pnl": 0.02532000000000001,
+        "cumulative": [
+          {
+            "date": "2026-12-09",
+            "cum_pnl": 0.02532000000000001,
+            "n": 6
+          }
+        ]
       },
       "0.02": {
         "threshold": 0.02,
         "n_picks": 9,
-        "n_open": 9,
-        "n_resolved": 0,
+        "n_open": 5,
+        "n_resolved": 4,
         "n_void": 0,
         "n_na": 0,
-        "mean_pnl": null,
-        "ci_lo": null,
-        "ci_hi": null,
-        "hit_rate": null,
-        "roi": null,
-        "total_pnl": 0.0,
-        "cumulative": []
+        "mean_pnl": 0.038099999999999995,
+        "ci_lo": -0.35500000000000004,
+        "ci_hi": 0.4312,
+        "hit_rate": 0.5,
+        "roi": 0.08327868852459015,
+        "total_pnl": 0.15239999999999998,
+        "cumulative": [
+          {
+            "date": "2026-12-09",
+            "cum_pnl": 0.15239999999999998,
+            "n": 4
+          }
+        ]
       },
       "0.05": {
         "threshold": 0.05,
         "n_picks": 3,
-        "n_open": 3,
-        "n_resolved": 0,
+        "n_open": 1,
+        "n_resolved": 2,
         "n_void": 0,
         "n_na": 0,
-        "mean_pnl": null,
-        "ci_lo": null,
-        "ci_hi": null,
-        "hit_rate": null,
-        "roi": null,
-        "total_pnl": 0.0,
-        "cumulative": []
+        "mean_pnl": 0.4312,
+        "ci_lo": 0.3626,
+        "ci_hi": 0.4998,
+        "hit_rate": 1.0,
+        "roi": 0.77,
+        "total_pnl": 0.8624,
+        "cumulative": [
+          {
+            "date": "2026-12-09",
+            "cum_pnl": 0.8624,
+            "n": 2
+          }
+        ]
       }
     }
   },
