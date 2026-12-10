@@ -72,8 +72,12 @@ class FakeClient:
         self.calls.append((url, params))
         if url.endswith("/markets/keyset"):
             return {"markets": self.listing}
-        if url.endswith("/prices-history"):
-            return {"history": self.history.get(params["market"], [])}
+        if url.endswith("/v2/prices-history"):
+            h = self.history.get(params["token_id"], [])
+            return {
+                "data": [{"timestamp": x["t"], "price": x["p"]} for x in h],
+                "pagination": {"limit": 10000, "offset": 0, "has_more": False, "next_cursor": None},
+            }
         if "/markets/" in url:
             mid = url.rsplit("/", 1)[1]
             return self.markets.get(
@@ -471,10 +475,11 @@ def test_live_client_status_handling(monkeypatch):  # F02
     "payload",
     [
         None,  # 404 on prices-history
-        {"error": "invalid token"},  # 200 error object without a history key
-        {"history": [{"t": NOW - 60, "p": 1.5}]},
-        {"history": [{"t": "x", "p": 0.4}]},
-        {"history": [{"t": NOW - 60}]},
+        {"error": "invalid token"},  # 200 error object without a data key
+        {"history": [{"t": NOW - 60, "p": 1.5}]},  # the retired CLOB shape is not a history
+        {"data": [{"timestamp": NOW - 60, "price": 1.5}]},
+        {"data": [{"timestamp": "x", "price": 0.4}]},
+        {"data": [{"timestamp": NOW - 60}]},
     ],
 )
 def test_history_errors_abort_before_writing(rule, tmp_path, payload):  # F02
@@ -482,12 +487,38 @@ def test_history_errors_abort_before_writing(rule, tmp_path, payload):  # F02
     real = c.get_json
 
     def get_json(url, params, cache_key=None):
-        return payload if url.endswith("/prices-history") else real(url, params)
+        return payload if url.endswith("/v2/prices-history") else real(url, params)
 
     c.get_json = get_json
     with pytest.raises(fw.ForwardError, match="history"):
         fw.run(tmp_path, RULE, client=c, now_ts=NOW, **QUIET)
     assert list(tmp_path.iterdir()) == []  # no seen.csv, nothing at all
+
+
+def test_history_request_and_paging(rule):
+    """v2 prices-history: token_id + bucket_seconds (fidelity minutes * 60), cursor paging."""
+    pages = {
+        None: {
+            "data": [{"timestamp": NOW - 5 * DAY, "price": 0.5}],
+            "pagination": {"has_more": True, "next_cursor": "c1"},
+        },
+        "c1": {
+            "data": [{"timestamp": NOW - 3600, "price": 0.4}],
+            "pagination": {"has_more": False, "next_cursor": None},
+        },
+    }
+    seen = []
+
+    class C:
+        def get_json(self, url, params, cache_key=None):
+            seen.append((url, dict(params)))
+            return pages[params.get("cursor")]
+
+    t, p = fw.fetch_live_history(C(), "tok")
+    assert list(p) == [0.5, 0.4] and list(t) == [NOW - 5 * DAY, NOW - 3600]
+    assert all(u == "https://data-api.polymarket.com/v2/prices-history" for u, _ in seen)
+    assert seen[0][1] == {"token_id": "tok", "interval": "max", "bucket_seconds": 720 * 60}
+    assert seen[1][1]["cursor"] == "c1" and len(seen) == 2
 
 
 def test_valid_empty_history_is_no_price(rule):  # F02

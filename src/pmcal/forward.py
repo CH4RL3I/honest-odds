@@ -22,7 +22,7 @@ import httpx
 import numpy as np
 import pandas as pd
 
-from .api import CLOB, GAMMA, Client
+from .api import CLOB, DATA, GAMMA, Client
 from .fetch import FIDELITIES
 from .metrics import bootstrap_ci, expit, fit_recalibration, logit
 from .parse import (
@@ -522,23 +522,43 @@ def list_live_markets(client, run_ts: float) -> list[dict]:
     raise ForwardError(f"Gamma listing exceeded {MAX_PAGES} pages")
 
 
+def _history_pages(client, token: str, fid: int) -> list:
+    """All points of the v2 prices-history for one token at fidelity `fid` minutes, as the old
+    CLOB shape [{"t", "p"}]. The endpoint takes bucket_seconds (no `fidelity`, which it ignores),
+    answers 200 with an empty list for an unknown token and pages by cursor."""
+    out: list = []
+    cursor = None
+    for _ in range(MAX_PAGES):
+        params = {"token_id": token, "interval": "max", "bucket_seconds": fid * 60}
+        if cursor:
+            params["cursor"] = cursor
+        payload = client.get_json(f"{DATA}/v2/prices-history", params)
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            raise ForwardError(f"CLOB history for {token} is not a history: {str(payload)[:200]}")
+        out += [
+            {"t": x.get("timestamp"), "p": x.get("price")} if isinstance(x, dict) else x
+            for x in payload["data"]
+        ]
+        page = payload.get("pagination")
+        cursor = page.get("next_cursor") if isinstance(page, dict) else None
+        if not (isinstance(page, dict) and page.get("has_more") is True and cursor):
+            return out
+    raise ForwardError(f"CLOB history for {token} exceeded {MAX_PAGES} pages")
+
+
 def fetch_live_history(client, token: str):
     """Yes price history. A valid empty history is no history; anything else that is not a
     history (missing token, error object, bad points) fails the run before anything is written."""
     t = p = np.array([])
     for fid in FIDELITIES:
-        payload = client.get_json(
-            f"{CLOB}/prices-history", {"market": token, "interval": "max", "fidelity": fid}
-        )
-        if not isinstance(payload, dict) or not isinstance(payload.get("history"), list):
-            raise ForwardError(f"CLOB history for {token} is not a history: {str(payload)[:200]}")
-        for x in payload["history"]:
+        history = _history_pages(client, token, fid)
+        for x in history:
             ok = (
                 isinstance(x, dict) and isinstance(x.get("t"), int) and not isinstance(x["t"], bool)
             )
             if not ok or x["t"] <= 0 or _price(x.get("p")) is None or isinstance(x["p"], str):
                 raise ForwardError(f"CLOB history for {token} has a bad point: {str(x)[:200]}")
-        t, p = parse_history(payload)
+        t, p = parse_history({"history": history})
         if len(t):
             break
     return t, p
