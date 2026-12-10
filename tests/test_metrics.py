@@ -1,3 +1,5 @@
+from statistics import NormalDist
+
 import numpy as np
 import pytest
 
@@ -33,6 +35,16 @@ def test_wilson_coverage_simulation():
     assert 0.92 < cover < 0.98
 
 
+def test_wilson_at_unanimous_outcomes_with_custom_confidence():
+    z_sq = NormalDist().inv_cdf(0.9) ** 2
+    boundary = z_sq / (4 + z_sq)
+
+    lo, hi = wilson_interval([0, 4], [4, 4], alpha=0.2)
+
+    assert lo == pytest.approx([0.0, 1 - boundary])
+    assert hi == pytest.approx([boundary, 1.0])
+
+
 def test_calibration_table_counts_and_bins():
     price = np.array([0.05, 0.05, 0.15, 0.95, 1.0, 0.0])
     y = np.array([0, 1, 0, 1, 1, 0])
@@ -43,6 +55,18 @@ def test_calibration_table_counts_and_bins():
     last = t.iloc[-1]  # [0.9,1.0]: 0.95 and 1.0 (right edge included)
     assert last["n"] == 2
     assert (t["ci_lo"] <= t["freq"]).all() and (t["freq"] <= t["ci_hi"]).all()
+
+
+def test_calibration_table_respects_custom_edges_and_exact_boundary_prices():
+    price = [0.0, 0.24, 0.25, 0.5, 0.75, 1.0]
+    outcome = [0, 1, 1, 0, 1, 1]
+
+    table = calibration_table(price, outcome, edges=[0.0, 0.25, 0.75, 1.0])
+
+    assert table["bin_lo"].tolist() == [0.0, 0.25, 0.75]
+    assert table["bin_hi"].tolist() == [0.25, 0.75, 1.0]
+    assert table["n"].tolist() == [2, 2, 2]
+    assert table["freq"].tolist() == [0.5, 0.5, 1.0]
 
 
 def test_brier_and_logloss():
@@ -101,6 +125,10 @@ def test_holm_monotone_and_bounded():
     adj = holm([0.01, 0.04, 0.03, 0.5])
     assert adj == pytest.approx([0.04, 0.09, 0.09, 0.5])
     assert (adj >= np.array([0.01, 0.04, 0.03, 0.5])).all() and (adj <= 1).all()
+
+
+def test_holm_caps_large_adjusted_values_in_input_order():
+    assert holm([0.8, 0.01, 0.7, 0.99]) == pytest.approx([1.0, 0.04, 1.0, 1.0])
 
 
 def test_cluster_bootstrap_widens_with_clustering():
