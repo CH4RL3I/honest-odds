@@ -12,6 +12,7 @@ import httpx
 
 GAMMA = "https://gamma-api.polymarket.com"
 CLOB = "https://clob.polymarket.com"
+DATA = "https://data-api.polymarket.com"  # CLOB /prices-history was retired (HTTP 410) in favour of this
 UA = "pmcal-research/0.1 (academic calibration study; contact emiliogappa@gmail.com)"
 
 
