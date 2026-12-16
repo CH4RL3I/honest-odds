@@ -19,3 +19,6 @@ market_id,resolved_time,resolved_time_source,outcome,status,pnl_primary,pnl_at_a
 6684992,2026-12-10T16:34:55Z,closedTime,0,resolved,-0.162500,-0.153000
 6684994,2026-12-13T16:51:36Z,closedTime,0,resolved,-0.126500,-0.119000
 6935423,2026-12-10T22:59:12Z,closedTime,1,resolved,0.058800,0.058800
+5673503,2026-12-15T23:02:58Z,closedTime,0,resolved,-0.600000,-0.600000
+6367369,2026-12-15T22:50:51Z,closedTime,1,resolved,0.034300,0.039200
+6949183,2026-12-15T19:03:05Z,closedTime,1,resolved,0.030870,0.032340
